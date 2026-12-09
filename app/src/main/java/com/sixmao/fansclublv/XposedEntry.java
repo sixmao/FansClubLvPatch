@@ -1,10 +1,9 @@
 package com.sixmao.fansclublv;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -31,21 +30,24 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String MTH_NODE_GET = "LJII";
     private static final String MTH_NODE_SET = "LJIJ";
 
+    /** badge_N[_xmp].png */
+    private static final Pattern P_BADGE =
+            Pattern.compile("badge_\\d+(_xmp)?\\.png");
+    /** luna_badge[_v4|_v5|_with_tail]_N_xmp.png */
+    private static final Pattern P_LUNA =
+            Pattern.compile("luna_badge(?:_v\\d+|_with_tail)?_\\d+_xmp\\.png");
+
     private static ClassLoader sCl = null;
     private static boolean sHooked = false;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
-        if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
-            return;
-        }
+        if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
         sCl = lpparam.classLoader;
         XposedBridge.log(TAG + ": loaded, process=" + lpparam.processName);
 
         hookConverter();
-        if (!sHooked) {
-            hookFansClubDataClass();
-        }
+        if (!sHooked) hookFansClubDataClass();
     }
 
     private void hookConverter() {
@@ -100,12 +102,11 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     try {
                         patchLevel(param.thisObject);
                         patchBadge(param.thisObject);
-                    } catch (Throwable ignored) {
-                    }
+                    } catch (Throwable ignored) { }
                 }
             };
             int n = 0;
-            for (Method m : cls.getDeclaredMethods()) {
+            for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
                 if (m.getParameterCount() == 0) {
                     XposedBridge.hookMethod(m, hook);
                     n++;
@@ -146,37 +147,31 @@ public class XposedEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** 把 UserBadge.icons 里所有 IImageModel 的 uri/urls 改成 TO_LEVEL 版本 */
+    /** UserBadge.icons(Map) 里所有 IImageModel 的 uri/urls 换成 TO_LEVEL 版本 */
     private void patchBadge(Object fansClubData) {
         try {
             Object badge = XposedHelpers.callMethod(fansClubData, "Lr");
             if (badge == null) return;
 
-            // UserBadge.icons 是 public Map
-            Object iconsObj = null;
+            Object iconsObj;
             try {
                 iconsObj = XposedHelpers.getObjectField(badge, "icons");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": get icons failed: " + t);
                 return;
             }
             if (!(iconsObj instanceof Map)) return;
 
-            Map<?, ?> icons = (Map<?, ?>) iconsObj;
             int changed = 0;
-            for (Object v : icons.values()) {
-                if (v == null) continue;
-                if (patchImageModel(v)) changed++;
+            for (Object v : ((Map<?, ?>) iconsObj).values()) {
+                if (v != null && patchImageModel(v)) changed++;
             }
-            if (changed > 0) {
-                XposedBridge.log(TAG + ": badge icons patched, count=" + changed);
-            }
+            if (changed > 0)
+                XposedBridge.log(TAG + ": badge icons patched count=" + changed);
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": patchBadge error: " + t);
         }
     }
 
-    /** 改写单个 IImageModel 的 uri + urls */
     private boolean patchImageModel(Object model) {
         try {
             Object uriObj = XposedHelpers.callMethod(model, "getUri");
@@ -184,10 +179,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
             String uri = (String) uriObj;
             if (!uri.contains("fansclub")) return false;
 
-            String newUri = rewriteUri(uri);
             boolean changed = false;
 
-            if (newUri != null && !newUri.equals(uri)) {
+            String newUri = rewriteUri(uri);
+            if (newUri != null) {
                 try {
                     XposedHelpers.callMethod(model, "setUri", newUri);
                     changed = true;
@@ -196,23 +191,21 @@ public class XposedEntry implements IXposedHookLoadPackage {
                 }
             }
 
-            // 同步改 urls 列表
             try {
                 Object urlsObj = XposedHelpers.callMethod(model, "getUrls");
                 if (urlsObj instanceof List) {
-                    List<?> urls = (List<?>) urlsObj;
                     List<String> neu = new ArrayList<>();
                     boolean listChanged = false;
-                    for (Object u : urls) {
+                    for (Object u : (List<?>) urlsObj) {
                         if (u instanceof String) {
                             String su = (String) u;
                             String nu = rewriteUri(su);
-                            if (nu != null && !nu.equals(su)) {
+                            if (nu != null) {
                                 neu.add(nu);
                                 listChanged = true;
-                                continue;
+                            } else {
+                                neu.add(su);
                             }
-                            neu.add(su);
                         }
                     }
                     if (listChanged) {
@@ -224,12 +217,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
                         }
                     }
                 }
-            } catch (Throwable ignored) {
-            }
+            } catch (Throwable ignored) { }
 
-            if (changed) {
-                XposedBridge.log(TAG + ": imageModel " + uri + " -> " + newUri);
-            }
+            if (changed)
+                XposedBridge.log(TAG + ": img " + uri + " -> " + newUri);
             return changed;
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": patchImageModel error: " + t);
@@ -237,25 +228,17 @@ public class XposedEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** 把 uri 里的等级位换成 TO_LEVEL */
+    /** 只在命中已知粉丝团灯牌命名时改写；返回 null 表示不改 */
     private static String rewriteUri(String uri) {
-        if (uri == null) return null;
+        if (uri == null || !uri.contains("fansclub")) return null;
         String out = uri;
+        String lv = String.valueOf(TO_LEVEL);
 
-        // ranklist_fansclub_pop_super_badge_5.png / _5_xmp.png
-        out = out.replaceAll("badge_(\\d+)(_xmp)?\\.png", "badge_" + TO_LEVEL + "$2.png");
-
-        // fansclub_live_luna_badge_v4_5_xmp.png / _v5_5_xmp / _with_tail_5_xmp
-        out = out.replaceAll("luna_badge(?:_(v\\d+|with_tail))?_(\\d+)_xmp\\.png",
-                "luna_badge_$1_" + TO_LEVEL + "_xmp.png");
-
-        // 处理不带 v 前缀简写
-        out = out.replaceAll("luna_badge_" + TO_LEVEL + "_(\\d+)_xmp",
-                "luna_badge_" + TO_LEVEL + "_xmp_marker_" + TO_LEVEL + "_$1");
-
-        // 兜底：把任意 _<数字>_xmp 换成 _12_xmp（仅限 fansclub 图片）
-        if (out.equals(uri) && uri.contains("fansclub") && uri.contains(".png")) {
-            out = uri.replaceAll("_(\\d{1,2})(_xmp)?\\.png", "_" + TO_LEVEL + "$2.png");
+        if (P_BADGE.matcher(out).find()) {
+            out = P_BADGE.matcher(out).replaceAll("badge_" + lv + "$1.png");
+        }
+        if (out.contains("luna_badge") && P_LUNA.matcher(out).find()) {
+            out = P_LUNA.matcher(out).replaceAll("luna_badge$1_" + lv + "_xmp.png");
         }
 
         if (out.equals(uri)) return null;
