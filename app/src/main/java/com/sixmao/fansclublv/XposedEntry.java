@@ -12,14 +12,18 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v4 调试版：把 patchBadge 每一步都打日志，定位到底卡在哪
+ * v5：
+ *  - 修正 key bug：icons 不在 UserBadge.icons 字段里（运行期为 null），
+ *    必须调 UserBadge.Lr() 走 DataNode.LJII(meta_icons) 拿 Map
+ *  - 去掉次数限制，改为按 level 值精确过滤
+ *  - 把读到的 Map 内容全部打日志（前若干次）
  */
 public class XposedEntry implements IXposedHookLoadPackage {
 
-    private static final String TAG = "FCLvPatch";
+    private static final String TAG = "FCLv";
     private static final String TARGET_PACKAGE = "com.ss.android.ugc.aweme";
 
-    private static final int MIN_LEVEL = 0;
+    private static final int MIN_LEVEL = 1;
     private static final int MAX_LEVEL = 20;
     private static final int TO_LEVEL = 12;
 
@@ -28,7 +32,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String CLS_FANSCLUBDATA =
             "com.bytedance.android.live.base.model.user.FansClubData";
     private static final String FLD_META_LEVEL = "meta_level";
-    private static final String FLD_META_BADGE = "meta_badge";
     private static final String MTH_NODE_GET = "LJII";
     private static final String MTH_NODE_SET = "LJIJ";
 
@@ -38,17 +41,17 @@ public class XposedEntry implements IXposedHookLoadPackage {
             Pattern.compile("luna_badge(?:_v\\d+|_with_tail)?_\\d+_xmp\\.png");
 
     private static ClassLoader sCl = null;
-    private static int sCount = 0;
+    private static int sLog = 0;
+    private static int sHit = 0;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
         sCl = lpparam.classLoader;
-        XposedBridge.log(TAG + ": v4 loaded, process=" + lpparam.processName);
+        XposedBridge.log(TAG + ": v5 loaded, process=" + lpparam.processName);
 
         try {
-            Class<?> cls = XposedHelpers.findClass(CLS_CONVERTER, sCl);
-            XposedBridge.log(TAG + ": found converter " + cls);
+            final Class<?> cls = XposedHelpers.findClass(CLS_CONVERTER, sCl);
             XposedBridge.hookAllMethods(cls, "LIZIZ", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -56,18 +59,13 @@ public class XposedEntry implements IXposedHookLoadPackage {
                         if (param.args == null || param.args.length == 0) return;
                         Object a0 = param.args[0];
                         if (a0 == null || !isFansClubData(a0)) return;
-                        int n = ++sCount;
-                        if (n > 12) return;   // 只详细打前 12 次
-                        XposedBridge.log(TAG + "#" + n + " enter, cls=" + a0.getClass().getName());
-                        dumpState(a0, n);
-                        patchLevel(a0, n);
-                        patchBadge(a0, n);
+                        handle(a0);
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + ": before error " + t);
+                        XposedBridge.log(TAG + ": err " + t);
                     }
                 }
             });
-            XposedBridge.log(TAG + ": v4 hook installed");
+            XposedBridge.log(TAG + ": v5 hook ok");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hook fail " + t);
         }
@@ -82,52 +80,125 @@ public class XposedEntry implements IXposedHookLoadPackage {
         return false;
     }
 
-    private void dumpState(Object data, int n) {
+    private void handle(Object data) {
+        Object node = XposedHelpers.callMethod(data, "getDataNode");
+        Object metaLevel = getStatic(data, FLD_META_LEVEL);
+        if (node == null || metaLevel == null) return;
+
+        Object raw = XposedHelpers.callMethod(node, MTH_NODE_GET, metaLevel, 0);
+        if (!(raw instanceof Integer)) return;
+        int level = (Integer) raw;
+
+        boolean verbose = sLog < 15;
+        if (verbose) sLog++;
+
+        if (level < MIN_LEVEL || level > MAX_LEVEL) {
+            if (verbose) XposedBridge.log(TAG + " skip level=" + level);
+            return;
+        }
+
+        // === 1. 取 badge ===
+        Object badge = null;
         try {
-            Object node = XposedHelpers.callMethod(data, "getDataNode");
-            XposedBridge.log(TAG + "#" + n + " node=" + node);
+            badge = XposedHelpers.callMethod(data, "Lr");
+        } catch (Throwable t) {
+            if (verbose) XposedBridge.log(TAG + " Lr() fail " + t);
+        }
 
-            Object metaLevel = getStatic(data, FLD_META_LEVEL);
-            Object metaBadge = getStatic(data, FLD_META_BADGE);
-            XposedBridge.log(TAG + "#" + n + " metaLevel=" + metaLevel + " metaBadge=" + metaBadge);
-
-            if (node != null && metaLevel != null) {
-                Object raw = XposedHelpers.callMethod(node, MTH_NODE_GET, metaLevel, 0);
-                XposedBridge.log(TAG + "#" + n + " levelRaw=" + raw);
+        // === 2. 用 UserBadge.Lr() 拿 icons Map（关键修正）===
+        Map<?, ?> icons = null;
+        if (badge != null) {
+            try {
+                Object m = XposedHelpers.callMethod(badge, "Lr");
+                if (m instanceof Map) icons = (Map<?, ?>) m;
+            } catch (Throwable t) {
+                if (verbose) XposedBridge.log(TAG + " badge.Lr() fail " + t);
             }
-            if (node != null && metaBadge != null) {
-                Object badgeRaw = XposedHelpers.callMethod(node, MTH_NODE_GET, metaBadge, null);
-                XposedBridge.log(TAG + "#" + n + " badgeRaw=" + (badgeRaw == null ? "null" : badgeRaw.getClass().getName()));
-            }
+        }
 
-            Object badge = XposedHelpers.callMethod(data, "Lr");
-            XposedBridge.log(TAG + "#" + n + " Lr()=" + badge);
-            if (badge != null) {
-                Object icons = XposedHelpers.getObjectField(badge, "icons");
-                XposedBridge.log(TAG + "#" + n + " icons=" + (icons == null ? "null" : icons.getClass().getName()));
-                if (icons instanceof Map) {
-                    Map<?, ?> m = (Map<?, ?>) icons;
-                    XposedBridge.log(TAG + "#" + n + " icons.size=" + m.size());
-                    int i = 0;
-                    for (Map.Entry<?, ?> e : m.entrySet()) {
-                        if (i++ >= 8) break;
-                        Object k = e.getKey();
-                        Object v = e.getValue();
-                        String vs = v == null ? "null" : v.getClass().getName();
-                        String uri = null;
-                        if (v != null) {
-                            try {
-                                Object u = XposedHelpers.callMethod(v, "getUri");
-                                uri = String.valueOf(u);
-                            } catch (Throwable ignored) { }
-                        }
-                        XposedBridge.log(TAG + "#" + n + "   key[" + k + "(" + (k == null ? "?" : k.getClass().getSimpleName()) + ")] " + vs + " uri=" + uri);
+        if (verbose) {
+            XposedBridge.log(TAG + " level=" + level + " badge=" + badge
+                    + " iconsMap=" + (icons == null ? "NULL" : icons.getClass().getSimpleName() + " size=" + icons.size()));
+        }
+
+        if (icons == null || icons.isEmpty()) {
+            // 实在没有，至少把 level 改掉
+            patchLevel(data, node, metaLevel, level, verbose);
+            return;
+        }
+
+        // === 3. 打印内容 + 改写 ===
+        int changed = 0;
+        int i = 0;
+        for (Map.Entry<?, ?> e : icons.entrySet()) {
+            Object k = e.getKey();
+            Object v = e.getValue();
+            String uri = null;
+            if (v != null) {
+                try {
+                    Object u = XposedHelpers.callMethod(v, "getUri");
+                    if (u instanceof String) uri = (String) u;
+                } catch (Throwable ignored) { }
+            }
+            if (verbose && i++ < 10) {
+                XposedBridge.log(TAG + "   key=" + k + "(" + (k == null ? "?" : k.getClass().getSimpleName())
+                        + ") model=" + (v == null ? "null" : v.getClass().getSimpleName())
+                        + " uri=" + uri);
+            }
+            if (v != null && uri != null && patchImageModel(v, uri, verbose)) changed++;
+        }
+
+        XposedBridge.log(TAG + " level=" + level + " PATCHED_ICONS=" + changed + "/" + icons.size());
+
+        patchLevel(data, node, metaLevel, level, verbose);
+        sHit++;
+    }
+
+    private void patchLevel(Object data, Object node, Object metaLevel, int level, boolean verbose) {
+        try {
+            if (level == TO_LEVEL) return;
+            XposedHelpers.callMethod(node, MTH_NODE_SET, metaLevel, TO_LEVEL);
+            if (verbose) XposedBridge.log(TAG + " level " + level + " -> " + TO_LEVEL);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " patchLevel fail " + t);
+        }
+    }
+
+    private boolean patchImageModel(Object model, String uri, boolean verbose) {
+        String newUri = rewriteUri(uri);
+        if (newUri == null) return false;
+
+        boolean ok = false;
+        try {
+            XposedHelpers.callMethod(model, "setUri", newUri);
+            ok = true;
+            if (verbose) XposedBridge.log(TAG + "   setUri OK -> " + newUri);
+        } catch (Throwable t) {
+            if (verbose) XposedBridge.log(TAG + "   setUri FAIL " + t);
+        }
+
+        try {
+            Object urlsObj = XposedHelpers.callMethod(model, "getUrls");
+            if (urlsObj instanceof List) {
+                List<String> neu = new ArrayList<>();
+                boolean lc = false;
+                for (Object u : (List<?>) urlsObj) {
+                    if (u instanceof String) {
+                        String nu = rewriteUri((String) u);
+                        if (nu != null) { neu.add(nu); lc = true; }
+                        else neu.add((String) u);
                     }
+                }
+                if (lc) {
+                    XposedHelpers.callMethod(model, "x6", neu);
+                    ok = true;
+                    if (verbose) XposedBridge.log(TAG + "   setUrls OK " + neu.size());
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "#" + n + " dumpState error " + t);
+            if (verbose) XposedBridge.log(TAG + "   setUrls FAIL " + t);
         }
+        return ok;
     }
 
     private Object getStatic(Object data, String field) {
@@ -140,98 +211,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
             }
         }
         return null;
-    }
-
-    private void patchLevel(Object data, int n) {
-        try {
-            Object node = XposedHelpers.callMethod(data, "getDataNode");
-            Object metaLevel = getStatic(data, FLD_META_LEVEL);
-            if (node == null || metaLevel == null) return;
-            Object raw = XposedHelpers.callMethod(node, MTH_NODE_GET, metaLevel, 0);
-            if (!(raw instanceof Integer)) return;
-            int lv = (Integer) raw;
-            if (lv < MIN_LEVEL || lv > MAX_LEVEL || lv == TO_LEVEL) return;
-            XposedHelpers.callMethod(node, MTH_NODE_SET, metaLevel, TO_LEVEL);
-            XposedBridge.log(TAG + "#" + n + " level " + lv + "->" + TO_LEVEL);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "#" + n + " patchLevel err " + t);
-        }
-    }
-
-    private void patchBadge(Object data, int n) {
-        try {
-            Object badge = XposedHelpers.callMethod(data, "Lr");
-            if (badge == null) {
-                XposedBridge.log(TAG + "#" + n + " badge NULL, fallback via meta_badge");
-                return;
-            }
-            Object iconsObj = XposedHelpers.getObjectField(badge, "icons");
-            if (iconsObj == null) {
-                XposedBridge.log(TAG + "#" + n + " icons NULL");
-                return;
-            }
-            if (!(iconsObj instanceof Map)) {
-                XposedBridge.log(TAG + "#" + n + " icons not Map: " + iconsObj.getClass().getName());
-                return;
-            }
-            Map<?, ?> icons = (Map<?, ?>) iconsObj;
-            int changed = 0;
-            for (Object v : icons.values()) {
-                if (v != null && patchImageModel(v, n)) changed++;
-            }
-            XposedBridge.log(TAG + "#" + n + " ICONS PATCHED count=" + changed + "/" + icons.size());
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "#" + n + " patchBadge err " + t);
-        }
-    }
-
-    private boolean patchImageModel(Object model, int n) {
-        try {
-            Object uriObj = XposedHelpers.callMethod(model, "getUri");
-            if (!(uriObj instanceof String)) return false;
-            String uri = (String) uriObj;
-
-            String newUri = rewriteUri(uri);
-            if (newUri == null) return false;
-
-            boolean changed = false;
-            try {
-                XposedHelpers.callMethod(model, "setUri", newUri);
-                changed = true;
-                XposedBridge.log(TAG + "#" + n + " setUri OK " + uri + " -> " + newUri);
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "#" + n + " setUri FAIL " + t);
-            }
-
-            try {
-                Object urlsObj = XposedHelpers.callMethod(model, "getUrls");
-                if (urlsObj instanceof List) {
-                    List<String> neu = new ArrayList<>();
-                    boolean lc = false;
-                    for (Object u : (List<?>) urlsObj) {
-                        if (u instanceof String) {
-                            String su = (String) u;
-                            String nu = rewriteUri(su);
-                            if (nu != null) { neu.add(nu); lc = true; }
-                            else neu.add(su);
-                        }
-                    }
-                    if (lc) {
-                        try {
-                            XposedHelpers.callMethod(model, "x6", neu);
-                            changed = true;
-                            XposedBridge.log(TAG + "#" + n + " setUrls OK size=" + neu.size());
-                        } catch (Throwable t) {
-                            XposedBridge.log(TAG + "#" + n + " setUrls FAIL " + t);
-                        }
-                    }
-                }
-            } catch (Throwable ignored) { }
-            return changed;
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "#" + n + " patchImageModel err " + t);
-            return false;
-        }
     }
 
     private static String rewriteUri(String uri) {
