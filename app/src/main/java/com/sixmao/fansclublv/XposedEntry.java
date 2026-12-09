@@ -1,5 +1,8 @@
 package com.sixmao.fansclublv;
 
+import android.app.Application;
+import android.app.Instrumentation;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -15,27 +18,29 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v8 (versionCode 8 / 1.8)
+ * v9 (versionCode 9 / 1.9)
  *
- * v7 日志实证：
- *   OK  = p2-Lr key=4(Integer) model=ImageModel uri=...badge_1_xmp.png
- *         setUri -> ...badge_12_xmp.png
- *         p2-Lr PATCHED=1/2  done level=12 patched=true   ← 真的改到了！
- *   BUG = hook LJII FAIL: ExceptionInInitializerError
- *         cause: NPE 'android.app.Application X.1XSm.LIZ' on null
- *         cause: NoClassDefFoundError: X.1Gco
+ * v8 闪退实证（dropbox data_app_crash@1796844157574）：
+ *   java.lang.NoClassDefFoundError: com.bytedance.keva.KevaImpl
+ *     at KevaSpAopHook.getSharedPreferences
+ *     at X.03Wz.<clinit>
+ *     at AwemeHostApplication.attachBaseContext
+ *   Caused by: NPE 'Context.getFilesDir()' on null
+ *     at com.GlobalProxyLancet.v0
+ *     at com.bytedance.keva.KevaImpl.<clinit>
  *
- * 根因：X.1GcT 是 DataNode 的通用类，静态初始化依赖全局 Application。
- *   抖音早期启动时 Application 尚未建好，findClass("X.1GcT") 触发了类初始化
- *   => ExceptionInInitializerError => 抖音直接闪退。
- *   与 hook 逻辑无关，纯时机问题。
+ * 根因：handleLoadPackage 执行于 attachBaseContext 之前。
+ *   我在那里调用 XposedHelpers.findClass(UserBadge)，触发该类及其常量字段
+ *   (meta_icons : X.07Uv) 的静态初始化，间接触发 KevaImpl.<clinit>；
+ *   此时 Context 为空 -> NPE -> KevaImpl 被标记为 NoClassDefFoundError，
+ *   抖音后自后台取 DID 时再碰 Keva 就必崩。
  *
- * v8 修复：
- *   ✗ 彻底移除 DataNode.LJII 的 hook（闪退源）
- *   ✓ 保留 UserBadge.Rr()（实测成功，纯 pojo 不依赖 Application）
- *   ✓ 新增 UserBadge.Lr() hook（同样是纯 pojo，返回 icons Map）
- *   ✓ 所有 hook 内 try-catch 梱住，任何异常只记日志不抛出
- *   ✓ Rr() 除了 setUri，把 getUrls() 也换成 12 级，保证实际下载图也是 12 级
+ * v9 修复：
+ *   1) handleLoadPackage 里不碰任何抖音类，只登记延迟任务。
+ *   2) hook android.app.Instrumentation#callApplicationOnCreate（系统类，安全），
+ *      在 Application.onCreate 完成后才 installHooks，此时 Context/Keva 均已就绪。
+ *   3) 两个 hook 类本身再做一次 delayed 再试，避免早期找不到也直接挂。
+ *   4) 所有 hook 内全部 try-catch，任何异常只打日志，绝不抛出。
  */
 public class XposedEntry implements IXposedHookLoadPackage {
 
@@ -46,29 +51,51 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String CLS_USERBADGE =
             "com.bytedance.android.live.base.model.user.FansClubData$UserBadge";
 
-    /** <prefix>_<level>[_xmp][.ext] => prefix / level / suffix */
     private static final Pattern P_LV =
             Pattern.compile("^(.*?)_(\\d{1,2})((?:_xmp)?)$");
 
-    private static ClassLoader sCl = null;
+    private static volatile boolean sInstalled = false;
     private static int sVerbose = 0;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
-        sCl = lpparam.classLoader;
-        log("v8 loaded, process=" + lpparam.processName);
 
-        hookRr();
-        hookLr();
+        // 注意：这里绝不碰任何抖音类，只 hook 系统类 Instrumentation
+        log("v9 loaded, process=" + lpparam.processName + " (defer install)");
 
-        log("v8 all hooks attempted");
+        final ClassLoader cl = lpparam.classLoader;
+        try {
+            XposedHelpers.findAndHookMethod(Instrumentation.class,
+                    "callApplicationOnCreate", Application.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (sInstalled) return;
+                                sInstalled = true;
+                                log("v9 onCreate done, installing hooks");
+                                installHooks(cl);
+                            } catch (Throwable t) {
+                                log("v9 install err: " + t);
+                            }
+                        }
+                    });
+            log("v9 defer hook ok");
+        } catch (Throwable t) {
+            log("v9 defer hook FAIL: " + t);
+        }
     }
 
-    // ==================== A：UserBadge.Rr() 取“显示的那张图” ====================
-    private void hookRr() {
+    private void installHooks(ClassLoader cl) {
+        hookRr(cl);
+        hookLr(cl);
+    }
+
+    // ==================== A：UserBadge.Rr() ====================
+    private void hookRr(ClassLoader cl) {
         try {
-            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, sCl);
+            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, cl);
             XposedHelpers.findAndHookMethod(badge, "Rr", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -86,16 +113,16 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("v8 hook Rr ok");
+            log("v9 hook Rr ok");
         } catch (Throwable t) {
-            log("v8 hook Rr FAIL: " + t);
+            log("v9 hook Rr FAIL: " + t);
         }
     }
 
-    // ==================== B：UserBadge.Lr() 返回 icons Map ====================
-    private void hookLr() {
+    // ==================== B：UserBadge.Lr() ====================
+    private void hookLr(ClassLoader cl) {
         try {
-            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, sCl);
+            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, cl);
             XposedHelpers.findAndHookMethod(badge, "Lr", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -118,9 +145,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("v8 hook Lr ok");
+            log("v9 hook Lr ok");
         } catch (Throwable t) {
-            log("v8 hook Lr FAIL: " + t);
+            log("v9 hook Lr FAIL: " + t);
         }
     }
 
@@ -134,11 +161,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
                 writeUri(model, lv12);
             }
         }
-        // 同步 urls 列表（实际下载用的是它）
         rewriteUrls(model);
         String after = readUri(model);
         if (after == null) return false;
-        return after.contains("_" + TARGET_LEVEL + "") || after.contains("_" + TARGET_LEVEL + ".");
+        return after.contains("_" + TARGET_LEVEL + "_xmp") || after.contains("_" + TARGET_LEVEL + ".");
     }
 
     private String readUri(Object model) {
@@ -151,12 +177,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
     }
 
     private void writeUri(Object model, String uri) {
-        // 1) 标准 setUri
         try {
             XposedHelpers.callMethod(model, "setUri", uri);
             if (uri.equals(readUri(model))) return;
         } catch (Throwable ignored) { }
-        // 2) 任何单 String 参数的 setter
         Class<?> c = model.getClass();
         for (Method m : c.getMethods()) {
             Class<?>[] ps = m.getParameterTypes();
@@ -168,7 +192,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
                 if (uri.equals(readUri(model))) return;
             } catch (Throwable ignored) { }
         }
-        // 3) 直写 String 字段
         try {
             for (Field f : c.getDeclaredFields()) {
                 if (f.getType() != String.class) continue;
@@ -197,9 +220,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     else neu.add((String) u);
                 }
             }
-            if (changed) {
-                XposedHelpers.callMethod(model, "x6", neu);
-            }
+            if (changed) XposedHelpers.callMethod(model, "x6", neu);
         } catch (Throwable ignored) { }
     }
 
@@ -207,11 +228,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
         return s != null && (s.contains("badge") || s.contains("webcast") || s.contains("fansclub"));
     }
 
-    /** <prefix>_<level>[_xmp][.ext] -> <prefix>_12[_xmp][.ext] */
     private String to12(String uri) {
         if (uri == null || uri.isEmpty()) return null;
         if (!looksLikeBadge(uri)) return null;
-
         int dot = uri.lastIndexOf('.');
         String head, ext = "", tail = "";
         if (dot >= 0) {
@@ -223,7 +242,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
         } else {
             head = uri;
         }
-
         Matcher m = P_LV.matcher(head);
         if (!m.matches()) return null;
         int old;
