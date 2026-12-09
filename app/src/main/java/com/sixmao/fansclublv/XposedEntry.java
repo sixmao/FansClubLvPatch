@@ -3,7 +3,7 @@ package com.sixmao.fansclublv;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -15,19 +15,27 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v7 (versionCode 7 / 1.7)
+ * v8 (versionCode 8 / 1.8)
  *
- * v6 日志实证：进了粉丝团页，但 X.0Hon.LIZIZ 一次都没被调用
- *   => 钱包->粉丝团页不走直播间转换器，必须换底层入口
+ * v7 日志实证：
+ *   OK  = p2-Lr key=4(Integer) model=ImageModel uri=...badge_1_xmp.png
+ *         setUri -> ...badge_12_xmp.png
+ *         p2-Lr PATCHED=1/2  done level=12 patched=true   ← 真的改到了！
+ *   BUG = hook LJII FAIL: ExceptionInInitializerError
+ *         cause: NPE 'android.app.Application X.1XSm.LIZ' on null
+ *         cause: NoClassDefFoundError: X.1Gco
  *
- * v7 改走两个真正的底层入口：
- *   A) UserBadge.Rr()   —— 取“要显示的灯牌图”的唯一方法，实现是 Map.get(6)/get(5)/get(4) 优先取
- *   B) X.1GcT.LJII(key, def) —— 所有字段读取出口（public，可 hook）
- *       meta_level -> 返回 12
- *       meta_icons -> 改写 Map 内 IImageModel 的 uri
- *       meta_badge -> 拿到 UserBadge 后改其内部 meta_icons
+ * 根因：X.1GcT 是 DataNode 的通用类，静态初始化依赖全局 Application。
+ *   抖音早期启动时 Application 尚未建好，findClass("X.1GcT") 触发了类初始化
+ *   => ExceptionInInitializerError => 抖音直接闪退。
+ *   与 hook 逻辑无关，纯时机问题。
  *
- * 点睛：Rr() 返回的是具体实现对象，不 new，直接 setUri 改，类型完全兼容。
+ * v8 修复：
+ *   ✗ 彻底移除 DataNode.LJII 的 hook（闪退源）
+ *   ✓ 保留 UserBadge.Rr()（实测成功，纯 pojo 不依赖 Application）
+ *   ✓ 新增 UserBadge.Lr() hook（同样是纯 pojo，返回 icons Map）
+ *   ✓ 所有 hook 内 try-catch 梱住，任何异常只记日志不抛出
+ *   ✓ Rr() 除了 setUri，把 getUrls() 也换成 12 级，保证实际下载图也是 12 级
  */
 public class XposedEntry implements IXposedHookLoadPackage {
 
@@ -35,188 +43,102 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String TARGET_PACKAGE = "com.ss.android.ugc.aweme";
     private static final int TARGET_LEVEL = 12;
 
-    private static final String CLS_DATANODE = "X.1GcT";
-    private static final String CLS_FANSCLUBDATA =
-            "com.bytedance.android.live.base.model.user.FansClubData";
     private static final String CLS_USERBADGE =
             "com.bytedance.android.live.base.model.user.FansClubData$UserBadge";
 
+    /** <prefix>_<level>[_xmp][.ext] => prefix / level / suffix */
     private static final Pattern P_LV =
             Pattern.compile("^(.*?)_(\\d{1,2})((?:_xmp)?)$");
 
     private static ClassLoader sCl = null;
-    private static Field F_RESULT = null;
     private static int sVerbose = 0;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
         sCl = lpparam.classLoader;
-        log("v7 loaded, process=" + lpparam.processName);
+        log("v8 loaded, process=" + lpparam.processName);
 
-        tryHook("Rr", new Runnable() { public void run() { hookRr(); } });
-        tryHook("LJII", new Runnable() { public void run() { hookDataNodeGet(); } });
+        hookRr();
+        hookLr();
 
-        log("v7 all hooks attempted");
+        log("v8 all hooks attempted");
     }
 
-    private void tryHook(String name, Runnable r) {
-        try {
-            r.run();
-            log("v7 hook " + name + " ok");
-        } catch (Throwable t) {
-            log("v7 hook " + name + " FAIL: " + t);
-            Throwable c = t.getCause();
-            if (c != null) log("v7 cause: " + c);
-        }
-    }
-
-    // ==================== 路径 A：UserBadge.Rr() ====================
+    // ==================== A：UserBadge.Rr() 取“显示的那张图” ====================
     private void hookRr() {
-        Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, sCl);
-        XposedHelpers.findAndHookMethod(badge, "Rr", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    Object model = getResult(param);
-                    if (model == null) {
-                        if (sVerbose < 5) { sVerbose++; log("v7 Rr -> null"); }
-                        return;
-                    }
-                    String orig = readUri(model);
-                    boolean ok = force12(model);
-                    String now = readUri(model);
-                    if (sVerbose < 40) {
-                        sVerbose++;
-                        log("v7 Rr ok=" + ok + " " + orig + " -> " + now);
-                    }
-                } catch (Throwable t) {
-                    log("v7 Rr err: " + t);
-                }
-            }
-        });
-    }
-
-    // ==================== 路径 B：DataNode.LJII ====================
-    private void hookDataNodeGet() {
-        Class<?> dn = XposedHelpers.findClass(CLS_DATANODE, sCl);
-
-        final Object KEY_LEVEL = staticField(CLS_FANSCLUBDATA, "meta_level");
-        final Object KEY_BADGE = staticField(CLS_FANSCLUBDATA, "meta_badge");
-        final Object KEY_ICONS = staticField(CLS_USERBADGE, "meta_icons");
-        log("v7 keys level=" + KEY_LEVEL + " badge=" + KEY_BADGE + " icons=" + KEY_ICONS);
-
-        XposedBridge.hookAllMethods(dn, "LJII", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    Object[] a = param.args;
-                    if (a == null || a.length < 1) return;
-                    Object key = a[0];
-                    if (key == null) return;
-
-                    // (1) meta_level -> 12
-                    if (KEY_LEVEL != null && KEY_LEVEL.equals(key)) {
-                        Object r = getResult(param);
-                        if (r instanceof Integer) {
-                            int v = (Integer) r;
-                            if (v >= 0 && v <= 20 && v != TARGET_LEVEL) {
-                                setResult(param, TARGET_LEVEL);
-                                log("v7 LJII level " + v + " -> " + TARGET_LEVEL);
-                            }
-                        }
-                        return;
-                    }
-
-                    // (2) meta_icons -> 改 Map
-                    if (KEY_ICONS != null && KEY_ICONS.equals(key)) {
-                        Object r = getResult(param);
-                        if (r instanceof Map) {
-                            int n = patchMap((Map<?, ?>) r, "icons");
-                            if (n > 0) log("v7 LJII icons PATCHED=" + n);
-                        }
-                        return;
-                    }
-
-                    // (3) meta_badge -> 改 UserBadge 内部 icons
-                    if (KEY_BADGE != null && KEY_BADGE.equals(key)) {
-                        Object r = getResult(param);
-                        if (r != null) {
-                            int n = patchBadgeInner(r);
-                            if (n > 0) log("v7 LJII badge inner PATCHED=" + n);
-                        }
-                    }
-                } catch (Throwable t) {
-                    log("v7 LJII err: " + t);
-                }
-            }
-        });
-    }
-
-    private int patchBadgeInner(Object badgeObj) {
         try {
-            Object dnNode = null;
-            for (String nm : new String[]{"getDataNode", "LJIIIIZZ", "LJIIIZ"}) {
-                try {
-                    dnNode = XposedHelpers.callMethod(badgeObj, nm);
-                    if (dnNode != null) break;
-                } catch (Throwable ignored) { }
-            }
-            if (dnNode == null) return 0;
-
-            Object kIcons = staticField(CLS_USERBADGE, "meta_icons");
-            if (kIcons == null) return 0;
-
-            Method m = null;
-            for (Method mm : dnNode.getClass().getMethods()) {
-                if (mm.getName().equals("LJII") && mm.getParameterTypes().length == 2) { m = mm; break; }
-            }
-            if (m == null) return 0;
-
-            Object mp = m.invoke(dnNode, kIcons, new LinkedHashMap<Object, Object>());
-            if (mp instanceof Map) {
-                int n = patchMap((Map<?, ?>) mp, "badgeInner");
-                if (n > 0) {
-                    try { m.invoke(dnNode, kIcons, mp); } catch (Throwable ignored) { }
+            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, sCl);
+            XposedHelpers.findAndHookMethod(badge, "Rr", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object model = param.getResult();
+                        if (model == null) return;
+                        String before = readUri(model);
+                        boolean ok = force12(model);
+                        if (sVerbose < 40) {
+                            sVerbose++;
+                            log("Rr ok=" + ok + " " + shortU(before) + " -> " + shortU(readUri(model)));
+                        }
+                    } catch (Throwable t) {
+                        log("Rr inner err: " + t);
+                    }
                 }
-                return n;
-            }
+            });
+            log("v8 hook Rr ok");
         } catch (Throwable t) {
-            log("v7 patchBadgeInner err: " + t);
+            log("v8 hook Rr FAIL: " + t);
         }
-        return 0;
     }
 
-    private int patchMap(Map<?, ?> mp, String tag) {
-        if (mp == null || mp.isEmpty()) {
-            if (sVerbose < 20) { sVerbose++; log("v7 " + tag + " map null/empty"); }
-            return 0;
-        }
-        int n = 0;
+    // ==================== B：UserBadge.Lr() 返回 icons Map ====================
+    private void hookLr() {
         try {
-            for (Map.Entry<?, ?> e : mp.entrySet()) {
-                Object val = e.getValue();
-                if (val == null) continue;
-                if (sVerbose < 20) {
-                    sVerbose++;
-                    log("v7 " + tag + " key=" + e.getKey() + " uri=" + readUri(val));
+            Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, sCl);
+            XposedHelpers.findAndHookMethod(badge, "Lr", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object r = param.getResult();
+                        if (!(r instanceof Map)) return;
+                        Map<?, ?> mp = (Map<?, ?>) r;
+                        if (mp.isEmpty()) return;
+                        int n = 0;
+                        for (Object v : mp.values()) {
+                            if (v == null) continue;
+                            if (force12(v)) n++;
+                        }
+                        if (n > 0 && sVerbose < 40) {
+                            sVerbose++;
+                            log("Lr PATCHED=" + n + "/" + mp.size());
+                        }
+                    } catch (Throwable t) {
+                        log("Lr inner err: " + t);
+                    }
                 }
-                if (force12(val)) n++;
-            }
+            });
+            log("v8 hook Lr ok");
         } catch (Throwable t) {
-            log("v7 patchMap err: " + t);
+            log("v8 hook Lr FAIL: " + t);
         }
-        return n;
     }
 
     // ==================== 核心改写 ====================
     private boolean force12(Object model) {
+        if (model == null) return false;
         String uri = readUri(model);
-        if (uri == null) return false;
-        String lv12 = to12(uri);
-        if (lv12 == null) return false;
-        if (lv12.equals(uri)) return true;
-        return writeUri(model, lv12);
+        if (uri != null) {
+            String lv12 = to12(uri);
+            if (lv12 != null && !lv12.equals(uri)) {
+                writeUri(model, lv12);
+            }
+        }
+        // 同步 urls 列表（实际下载用的是它）
+        rewriteUrls(model);
+        String after = readUri(model);
+        if (after == null) return false;
+        return after.contains("_" + TARGET_LEVEL + "") || after.contains("_" + TARGET_LEVEL + ".");
     }
 
     private String readUri(Object model) {
@@ -228,14 +150,13 @@ public class XposedEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private boolean writeUri(Object model, String uri) {
-        // 1) setUri(String)
+    private void writeUri(Object model, String uri) {
+        // 1) 标准 setUri
         try {
             XposedHelpers.callMethod(model, "setUri", uri);
-            if (uri.equals(readUri(model))) return true;
+            if (uri.equals(readUri(model))) return;
         } catch (Throwable ignored) { }
-
-        // 2) 任意单 String 参数方法 setXxx / x6 / bQ
+        // 2) 任何单 String 参数的 setter
         Class<?> c = model.getClass();
         for (Method m : c.getMethods()) {
             Class<?>[] ps = m.getParameterTypes();
@@ -244,11 +165,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
             if (!(nm.startsWith("set") || nm.equals("x6") || nm.equals("bQ"))) continue;
             try {
                 m.invoke(model, uri);
-                if (uri.equals(readUri(model))) return true;
+                if (uri.equals(readUri(model))) return;
             } catch (Throwable ignored) { }
         }
-
-        // 3) 直接写 String 字段
+        // 3) 直写 String 字段
         try {
             for (Field f : c.getDeclaredFields()) {
                 if (f.getType() != String.class) continue;
@@ -256,18 +176,38 @@ public class XposedEntry implements IXposedHookLoadPackage {
                 Object cur = f.get(model);
                 if (cur instanceof String && looksLikeBadge((String) cur)) {
                     f.set(model, uri);
-                    if (uri.equals(readUri(model))) return true;
+                    if (uri.equals(readUri(model))) return;
                 }
             }
         } catch (Throwable ignored) { }
-        return false;
+    }
+
+    private void rewriteUrls(Object model) {
+        try {
+            Object urlsObj = XposedHelpers.callMethod(model, "getUrls");
+            if (!(urlsObj instanceof List)) return;
+            List<?> src = (List<?>) urlsObj;
+            if (src.isEmpty()) return;
+            List<String> neu = new ArrayList<>();
+            boolean changed = false;
+            for (Object u : src) {
+                if (u instanceof String) {
+                    String nu = to12((String) u);
+                    if (nu != null && !nu.equals(u)) { neu.add(nu); changed = true; }
+                    else neu.add((String) u);
+                }
+            }
+            if (changed) {
+                XposedHelpers.callMethod(model, "x6", neu);
+            }
+        } catch (Throwable ignored) { }
     }
 
     private boolean looksLikeBadge(String s) {
-        return s.contains("badge") || s.contains("webcast") || s.contains("fansclub");
+        return s != null && (s.contains("badge") || s.contains("webcast") || s.contains("fansclub"));
     }
 
-    /** <prefix>_<level>[_xmp]  ->  <prefix>_12[_xmp] */
+    /** <prefix>_<level>[_xmp][.ext] -> <prefix>_12[_xmp][.ext] */
     private String to12(String uri) {
         if (uri == null || uri.isEmpty()) return null;
         if (!looksLikeBadge(uri)) return null;
@@ -292,54 +232,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
         return m.group(1) + "_" + TARGET_LEVEL + m.group(3) + ext + tail;
     }
 
-    // ==================== 反射工具 ====================
-    private Object staticField(String cls, String name) {
-        try {
-            Class<?> c = XposedHelpers.findClass(cls, sCl);
-            Field f = c.getDeclaredField(name);
-            f.setAccessible(true);
-            return f.get(null);
-        } catch (Throwable t) {
-            log("staticField fail " + cls + "." + name + ": " + t);
-            return null;
-        }
-    }
-
-    private Object getResult(Object param) {
-        Object r = fieldResult(param);
-        if (r != null || true) {
-            try { return ((XC_MethodHook.MethodHookParam) param).getResult(); } catch (Throwable ignored) { }
-        }
-        return null;
-    }
-
-    private Object fieldResult(Object param) {
-        try {
-            if (F_RESULT == null) {
-                Class<?> pc = param.getClass();
-                while (pc != null) {
-                    try { F_RESULT = pc.getDeclaredField("result"); break; }
-                    catch (NoSuchFieldException e) { pc = pc.getSuperclass(); }
-                }
-                if (F_RESULT != null) F_RESULT.setAccessible(true);
-            }
-            return F_RESULT == null ? null : F_RESULT.get(param);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    private void setResult(Object param, Object value) {
-        try {
-            ((XC_MethodHook.MethodHookParam) param).setResult(value);
-            return;
-        } catch (Throwable ignored) { }
-        try {
-            fieldResult(param);
-            if (F_RESULT != null) F_RESULT.set(param, value);
-        } catch (Throwable t) {
-            log("setResult err: " + t);
-        }
+    private static String shortU(String u) {
+        if (u == null) return "null";
+        int i = u.lastIndexOf('/');
+        return i >= 0 ? u.substring(i + 1) : u;
     }
 
     private static void log(String s) {
