@@ -11,10 +11,14 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="抖音粉丝团等级 11 级显示为 12 级，其他等级不变" />
+            android:value="抖音粉丝团等级显示为 12 级（0-20 级全替换）" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
+
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
 
     </application>
 
