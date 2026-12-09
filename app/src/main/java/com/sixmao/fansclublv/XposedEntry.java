@@ -1,6 +1,7 @@
 package com.sixmao.fansclublv;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -37,6 +38,35 @@ public class XposedEntry implements IXposedHookLoadPackage {
 
     private static ClassLoader sCl = null;
     private static boolean sHooked = false;
+
+    /** 用反射拿 MethodHookParam.result，避开 API stub 字段访问问题 */
+    private static Object getResult(Object param) {
+        try {
+            Field f = param.getClass().getField("result");
+            return f.get(param);
+        } catch (Throwable t) {
+            try {
+                Method m = param.getClass().getMethod("getResult");
+                return m.invoke(param);
+            } catch (Throwable ignored) {
+            }
+            return null;
+        }
+    }
+
+    private static void setResult(Object param, Object value) {
+        try {
+            Field f = param.getClass().getField("result");
+            f.set(param, value);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = param.getClass().getMethod("setResult", Object.class);
+            m.invoke(param, value);
+        } catch (Throwable ignored) {
+        }
+    }
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
@@ -84,7 +114,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
-                    Object ret = param.result;
+                    Object ret = getResult(param);
                     if (ret == null) return;
                     if (!CLS_MODEL.equals(ret.getClass().getName())) return;
 
@@ -111,7 +141,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
                         return;
                     }
                     ctor.setAccessible(true);
-                    param.result = ctor.newInstance(v, TO_LEVEL, a, b, c);
+                    setResult(param, ctor.newInstance(v, TO_LEVEL, a, b, c));
                     XposedBridge.log(TAG + ": rebuilt model " + cur + " -> " + TO_LEVEL);
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + ": after error: " + t);
@@ -168,7 +198,15 @@ public class XposedEntry implements IXposedHookLoadPackage {
             if (node == null) return;
 
             Class<?> clsData = fansClubData.getClass();
-            Object metaLevel = XposedHelpers.getStaticObjectField(clsData, FLD_META_LEVEL);
+            Object metaLevel = null;
+            Class<?> c = clsData;
+            while (c != null && metaLevel == null) {
+                try {
+                    metaLevel = XposedHelpers.getStaticObjectField(c, FLD_META_LEVEL);
+                } catch (Throwable ignored) {
+                    c = c.getSuperclass();
+                }
+            }
             if (metaLevel == null) return;
 
             Object raw = XposedHelpers.callMethod(node, MTH_NODE_GET, metaLevel, 0);
