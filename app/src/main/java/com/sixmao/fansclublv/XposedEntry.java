@@ -23,12 +23,8 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String MTH_LIZIZ = "LIZIZ";
     private static final String MTH_LIZJ = "LIZJ";
 
-    private static final String CLS_MODEL = "X.0JIr";
-    private static final String FLD_MODEL_LEVEL = "z";
-    private static final String FLD_MODEL_NAME = "v";
-    private static final String FLD_MODEL_A = "A";
-    private static final String FLD_MODEL_B = "B";
-    private static final String FLD_MODEL_C = "C";
+    private static final String CLS_IMG_MODEL = "com.bytedance.android.live.api.IImageModel";
+    private static final String MTH_GET_URI = "getUri";
 
     private static final String CLS_FANSCLUBDATA =
             "com.bytedance.android.live.base.model.user.FansClubData";
@@ -38,8 +34,8 @@ public class XposedEntry implements IXposedHookLoadPackage {
 
     private static ClassLoader sCl = null;
     private static boolean sHooked = false;
+    private static boolean sImgHooked = false;
 
-    /** 用反射拿 MethodHookParam.result，避开 API stub 字段访问问题 */
     private static Object getResult(Object param) {
         try {
             Field f = param.getClass().getField("result");
@@ -54,7 +50,57 @@ public class XposedEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void setResult(Object param, Object value) {
+    @Override
+    public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
+        if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
+            return;
+        }
+        sCl = lpparam.classLoader;
+        XposedBridge.log(TAG + ": loaded, process=" + lpparam.processName);
+
+        hookConverter();
+        hookImageModel();
+        if (!sHooked) {
+            hookFansClubDataClass();
+        }
+    }
+
+    /** hook IImageModel.getUri()：把图标 uri 里的等级位换成 TO_LEVEL */
+    private void hookImageModel() {
+        if (sImgHooked) return;
+        try {
+            Class<?> cls = XposedHelpers.findClass(CLS_IMG_MODEL, sCl);
+            if (cls == null) {
+                XposedBridge.log(TAG + ": IImageModel null");
+                return;
+            }
+            XposedBridge.hookAllMethods(cls, MTH_GET_URI, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object ret = getResult(param);
+                        if (!(ret instanceof String)) return;
+                        String uri = (String) ret;
+                        if (!uri.contains("fansclub")) return;
+
+                        String neu = rewriteUri(uri);
+                        if (neu == null || neu.equals(uri)) return;
+
+                        setResultStr(param, neu);
+                        XposedBridge.log(TAG + ": uri " + uri + " -> " + neu);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + ": getUri error: " + t);
+                    }
+                }
+            });
+            sImgHooked = true;
+            XposedBridge.log(TAG + ": IImageModel.getUri hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookImageModel failed: " + t);
+        }
+    }
+
+    private static void setResultStr(Object param, String value) {
         try {
             Field f = param.getClass().getField("result");
             f.set(param, value);
@@ -68,18 +114,22 @@ public class XposedEntry implements IXposedHookLoadPackage {
         }
     }
 
-    @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
-        if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
-            return;
-        }
-        sCl = lpparam.classLoader;
-        XposedBridge.log(TAG + ": loaded, process=" + lpparam.processName);
+    /** 把 uri 里的 _<数字>_xmp / _<数字>.png / _v4_<数字>_xmp 等统一换成 TO_LEVEL */
+    private static String rewriteUri(String uri) {
+        String out = uri;
 
-        hookConverter();
-        if (!sHooked) {
-            hookFansClubDataClass();
-        }
+        // ranklist_fansclub_pop_super_badge_5.png -> _12.png
+        // ranklist_fansclub_pop_super_badge_5_xmp.png -> _12_xmp.png
+        out = out.replaceAll("badge_(\\d+)(_xmp)?\\.png", "badge_" + TO_LEVEL + "$2.png");
+
+        // fansclub_live_luna_badge_v4_5_xmp.png -> _v4_12_xmp.png
+        // fansclub_live_luna_badge_with_tail_5_xmp.png -> _with_tail_12_xmp.png
+        // fansclub_live_luna_badge_v5_5_xmp.png
+        out = out.replaceAll("luna_badge(?:_(?:v\\d+|with_tail))?_(\\d+)_xmp\\.png",
+                "luna_badge$1_" + TO_LEVEL + "_xmp.png");
+
+        if (out.equals(uri)) return null;
+        return out;
     }
 
     private void hookConverter() {
@@ -108,43 +158,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + ": before error: " + t);
-                }
-            }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    Object ret = getResult(param);
-                    if (ret == null) return;
-                    if (!CLS_MODEL.equals(ret.getClass().getName())) return;
-
-                    int cur = XposedHelpers.getIntField(ret, FLD_MODEL_LEVEL);
-                    if (cur < MIN_LEVEL || cur > MAX_LEVEL) return;
-                    if (cur == TO_LEVEL) return;
-
-                    Object v = XposedHelpers.getObjectField(ret, FLD_MODEL_NAME);
-                    Object a = XposedHelpers.getObjectField(ret, FLD_MODEL_A);
-                    Object b = XposedHelpers.getObjectField(ret, FLD_MODEL_B);
-                    Object c = XposedHelpers.getObjectField(ret, FLD_MODEL_C);
-
-                    Class<?> mc = ret.getClass();
-                    Constructor<?> ctor = null;
-                    for (Constructor<?> ct : mc.getDeclaredConstructors()) {
-                        Class<?>[] ps = ct.getParameterTypes();
-                        if (ps.length == 5 && ps[0] == String.class && ps[1] == int.class) {
-                            ctor = ct;
-                            break;
-                        }
-                    }
-                    if (ctor == null) {
-                        XposedBridge.log(TAG + ": no matching ctor");
-                        return;
-                    }
-                    ctor.setAccessible(true);
-                    setResult(param, ctor.newInstance(v, TO_LEVEL, a, b, c));
-                    XposedBridge.log(TAG + ": rebuilt model " + cur + " -> " + TO_LEVEL);
-                } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": after error: " + t);
                 }
             }
         };
