@@ -19,24 +19,22 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v12 (versionCode 12 / 1.12)
+ * v13 (versionCode 13 / 1.13)
  *
- * v11 日志实证：
- *   getUri fansclub_new_advanced_gray_badge_1_xmp.png -> ..._12_xmp.png  （82 次）
- *   fromString PATCHED = 0   fromMap = 2（非 badge）
- *   界面仍不变 => 这个 Lynx 页面不走 ImageModel，也不走 TemplateData.fromString
+ * v12 日志实证：v12 七个 hook 全部 ok，但 redirectUrl 零调用、getUri 82 次改对了却不生效。
+ *   => Lynx 的图片下载不走 ImageUrlRedirectUtils，而走 LynxImageManager。
  *
- * 关键突破（MT 反编译）：
- *   com.lynx.tasm.behavior.ui.image.ImageUrlRedirectUtils
- *     public static String redirectUrl(Context, String)  { return LIZIZ(ctx,url,false); }
- *     public static String LIZIZ(Context, String, boolean)
- *   => 这是 Lynx 下载图片前重写 URL 的官方钩子，hook 它就能拦下所有 Lynx 图片。
+ * MT 反编译关键发现：
+ *   com.lynx.tasm.behavior.ui.image.LynxImageManager
+ *     public final ImageRequestInfo LJ(int, int, String url, boolean)   ← 构造图片请求，args[2] 就是 URL！
+ *     public final void LJIJI(ImageRequestInfo)                        ← 提交请求
  *
- * v12 新增（主力）：
- *   1) ImageUrlRedirectUtils.redirectUrl(Context,String)   —— after 改返回值 ✅
- *   2) ImageUrlRedirectUtils.LIZIZ(Context,String,boolean) —— after 改返回值 ✅
- *   3) ImageRequestInfo 的 getUrl/setUrl（若存在）
- *   保留 v11 的 fromString/fromMap/getUri/Rr/Lr 以防其他页面。
+ * v13 主力：
+ *   before hook LynxImageManager.LJ(int,int,String,boolean)，直接改 args[2]。
+ *   这是 Lynx 唯一构建图片请求的入口，所有 Lynx <image src> 都过这它。
+ *   同时 before hook LJIJI，从 ImageRequestInfo 里改 url。
+ *
+ * 保留前几版所有 hook（fromString/fromMap/getUri/Rr/Lr/redirectUrl）。
  */
 public class XposedEntry implements IXposedHookLoadPackage {
 
@@ -51,6 +49,8 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private static final String CLS_TEMPLATEDATA = "com.lynx.tasm.TemplateData";
     private static final String CLS_URL_REDIRECT =
             "com.lynx.tasm.behavior.ui.image.ImageUrlRedirectUtils";
+    private static final String CLS_LYNX_IMG_MGR =
+            "com.lynx.tasm.behavior.ui.image.LynxImageManager";
 
     private static final Pattern P_LV =
             Pattern.compile("^(.*?)_(\\d{1,2})((?:_xmp)?)$");
@@ -61,7 +61,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
-        log("v12 loaded, process=" + lpparam.processName + " (defer install)");
+        log("v13 loaded, process=" + lpparam.processName + " (defer install)");
 
         final ClassLoader cl = lpparam.classLoader;
         try {
@@ -73,22 +73,23 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             try {
                                 if (sInstalled) return;
                                 sInstalled = true;
-                                log("v12 onCreate done, installing hooks");
+                                log("v13 onCreate done, installing hooks");
                                 installHooks(cl);
                             } catch (Throwable t) {
-                                log("v12 install err: " + t);
+                                log("v13 install err: " + t);
                             }
                         }
                     });
-            log("v12 defer hook ok");
+            log("v13 defer hook ok");
         } catch (Throwable t) {
-            log("v12 defer hook FAIL: " + t);
+            log("v13 defer hook FAIL: " + t);
         }
     }
 
     private void installHooks(ClassLoader cl) {
+        hookLynxImageRequest(cl);
+        hookLynxSubmit(cl);
         hookLynxRedirectUrl(cl);
-        hookLynxRedirectInner(cl);
         hookTemplateDataFromString(cl);
         hookTemplateDataFromMap(cl);
         hookImageModelGetUri(cl);
@@ -96,7 +97,88 @@ public class XposedEntry implements IXposedHookLoadPackage {
         hookLr(cl);
     }
 
-    // ======== 主力 A：ImageUrlRedirectUtils.redirectUrl(Context, String) ========
+    // ======== 主力 A：LynxImageManager.LJ(int,int,String,boolean) ========
+    private void hookLynxImageRequest(ClassLoader cl) {
+        try {
+            Class<?> c = XposedHelpers.findClass(CLS_LYNX_IMG_MGR, cl);
+            Class<?> iri = XposedHelpers.findClass(
+                    "com.lynx.tasm.image.model.ImageRequestInfo", cl);
+            XposedHelpers.findAndHookMethod(c, "LJ", int.class, int.class, String.class, boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object a2 = param.args[2];
+                                if (!(a2 instanceof String)) return;
+                                String url = (String) a2;
+                                String n = to12(url);
+                                if (n != null && !n.equals(url)) {
+                                    param.args[2] = n;
+                                    log("LynxLJ " + shortU(url) + " -> " + shortU(n));
+                                } else if (url.contains("badge") && sVerbose < 30) {
+                                    sVerbose++;
+                                    log("LynxLJ NOCHANGE " + shortU(url));
+                                }
+                            } catch (Throwable t) {
+                                log("LynxLJ err: " + t);
+                            }
+                        }
+                    });
+            log("v13 hook LynxImageManager.LJ ok, IRI=" + (iri != null));
+        } catch (Throwable t) {
+            log("v13 hook LynxImageManager.LJ FAIL: " + t);
+        }
+    }
+
+    // ======== 主力 B：LynxImageManager.LJIJI(ImageRequestInfo) ========
+    private void hookLynxSubmit(ClassLoader cl) {
+        try {
+            Class<?> c = XposedHelpers.findClass(CLS_LYNX_IMG_MGR, cl);
+            Class<?> iri = XposedHelpers.findClass(
+                    "com.lynx.tasm.image.model.ImageRequestInfo", cl);
+            XposedHelpers.findAndHookMethod(c, "LJIJI", iri, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object o = param.args[0];
+                        if (o == null) return;
+                        int n = patchIRI(o);
+                        if (n > 0) log("LJIJI patched=" + n);
+                    } catch (Throwable t) {
+                        log("LJIJI err: " + t);
+                    }
+                }
+            });
+            log("v13 hook LynxImageManager.LJIJI ok");
+        } catch (Throwable t) {
+            log("v13 hook LJIJI FAIL: " + t);
+        }
+    }
+
+    /** 递归扫 ImageRequestInfo 的 String 字段 */
+    private int patchIRI(Object iri) {
+        int n = 0;
+        try {
+            for (Field f : iri.getClass().getDeclaredFields()) {
+                f.setAccessible(true);
+                Object v = f.get(iri);
+                if (v instanceof String) {
+                    String s = (String) v;
+                    if (s.contains("badge")) {
+                        String ns = to12(s);
+                        if (ns != null && !ns.equals(s)) {
+                            f.set(iri, ns);
+                            n++;
+                            log("IRI field " + f.getName() + " " + shortU(s) + " -> " + shortU(ns));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        return n;
+    }
+
+    // ======== ImageUrlRedirectUtils ========
     private void hookLynxRedirectUrl(ClassLoader cl) {
         try {
             Class<?> c = XposedHelpers.findClass(CLS_URL_REDIRECT, cl);
@@ -112,47 +194,16 @@ public class XposedEntry implements IXposedHookLoadPackage {
                                 if (n != null && !n.equals(url)) {
                                     param.setResult(n);
                                     log("redirectUrl " + shortU(url) + " -> " + shortU(n));
-                                } else if (url.contains("badge") && sVerbose < 30) {
-                                    sVerbose++;
-                                    log("redirectUrl NOCHANGE " + shortU(url));
                                 }
-                            } catch (Throwable t) {
-                                log("redirectUrl inner err: " + t);
-                            }
+                            } catch (Throwable ignored) { }
                         }
                     });
-            log("v12 hook redirectUrl ok");
+            log("v13 hook redirectUrl ok");
         } catch (Throwable t) {
-            log("v12 hook redirectUrl FAIL: " + t);
+            log("v13 hook redirectUrl FAIL: " + t);
         }
     }
 
-    // ======== 主力 B：LIZIZ(Context, String, boolean) ========
-    private void hookLynxRedirectInner(ClassLoader cl) {
-        try {
-            Class<?> c = XposedHelpers.findClass(CLS_URL_REDIRECT, cl);
-            XposedBridge.hookAllMethods(c, "LIZIZ", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Object r = param.getResult();
-                        if (!(r instanceof String)) return;
-                        String url = (String) r;
-                        String n = to12(url);
-                        if (n != null && !n.equals(url)) {
-                            param.setResult(n);
-                            log("LIZIZ " + shortU(url) + " -> " + shortU(n));
-                        }
-                    } catch (Throwable ignored) { }
-                }
-            });
-            log("v12 hook LIZIZ ok");
-        } catch (Throwable t) {
-            log("v12 hook LIZIZ FAIL: " + t);
-        }
-    }
-
-    // ======== TemplateData.fromString ========
     private void hookTemplateDataFromString(ClassLoader cl) {
         try {
             Class<?> td = XposedHelpers.findClass(CLS_TEMPLATEDATA, cl);
@@ -167,14 +218,14 @@ public class XposedEntry implements IXposedHookLoadPackage {
                         String neu = patchJson(json);
                         if (neu != null && !neu.equals(json)) {
                             param.args[0] = neu;
-                            log("fromString PATCHED " + json.length() + " -> " + neu.length());
+                            log("fromString PATCHED");
                         }
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v12 hook fromString ok");
+            log("v13 hook fromString ok");
         } catch (Throwable t) {
-            log("v12 hook fromString FAIL: " + t);
+            log("v13 hook fromString FAIL: " + t);
         }
     }
 
@@ -192,9 +243,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v12 hook fromMap ok");
+            log("v13 hook fromMap ok");
         } catch (Throwable t) {
-            log("v12 hook fromMap FAIL: " + t);
+            log("v13 hook fromMap FAIL: " + t);
         }
     }
 
@@ -213,9 +264,8 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             try { e.setValue(ns); n++; } catch (Throwable ignored) { }
                         }
                     }
-                } else if (v instanceof Map) {
-                    n += walkMap((Map<?, ?>) v, depth + 1);
-                } else if (v instanceof List) {
+                } else if (v instanceof Map) n += walkMap((Map<?, ?>) v, depth + 1);
+                else if (v instanceof List) {
                     for (Object o : (List<?>) v) {
                         if (o instanceof Map) n += walkMap((Map<?, ?>) o, depth + 1);
                     }
@@ -245,12 +295,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
             if (!hit) return null;
             m.appendTail(sb);
             return sb.toString();
-        } catch (Throwable t) {
-            return null;
-        }
+        } catch (Throwable t) { return null; }
     }
 
-    // ======== 保留：ImageModel.getUri ========
     private void hookImageModelGetUri(ClassLoader cl) {
         try {
             Class<?> im = XposedHelpers.findClass(CLS_IMAGEMODEL, cl);
@@ -266,13 +313,12 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v12 hook ImageModel.getUri ok");
+            log("v13 hook ImageModel.getUri ok");
         } catch (Throwable t) {
-            log("v12 hook getUri FAIL: " + t);
+            log("v13 hook getUri FAIL: " + t);
         }
     }
 
-    // ======== 保留：UserBadge.Rr / Lr ========
     private void hookRr(ClassLoader cl) {
         try {
             Class<?> badge = XposedHelpers.findClass(CLS_USERBADGE, cl);
@@ -285,9 +331,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v12 hook Rr ok");
+            log("v13 hook Rr ok");
         } catch (Throwable t) {
-            log("v12 hook Rr FAIL: " + t);
+            log("v13 hook Rr FAIL: " + t);
         }
     }
 
@@ -306,9 +352,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v12 hook Lr ok");
+            log("v13 hook Lr ok");
         } catch (Throwable t) {
-            log("v12 hook Lr FAIL: " + t);
+            log("v13 hook Lr FAIL: " + t);
         }
     }
 
@@ -334,17 +380,13 @@ public class XposedEntry implements IXposedHookLoadPackage {
     private void writeUri(Object model, String uri) {
         try {
             XposedHelpers.callMethod(model, "setUri", uri);
-            if (uri.equals(readUri(model))) return;
+            return;
         } catch (Throwable ignored) { }
         for (Method m : model.getClass().getMethods()) {
             Class<?>[] ps = m.getParameterTypes();
             if (ps.length != 1 || ps[0] != String.class) continue;
-            String nm = m.getName();
-            if (!(nm.startsWith("set") || nm.equals("x6"))) continue;
-            try {
-                m.invoke(model, uri);
-                if (uri.equals(readUri(model))) return;
-            } catch (Throwable ignored) { }
+            if (!m.getName().startsWith("set")) continue;
+            try { m.invoke(model, uri); return; } catch (Throwable ignored) { }
         }
     }
 
@@ -352,11 +394,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
         try {
             Object urlsObj = XposedHelpers.callMethod(model, "getUrls");
             if (!(urlsObj instanceof List)) return;
-            List<?> src = (List<?>) urlsObj;
-            if (src.isEmpty()) return;
             List<String> neu = new ArrayList<>();
             boolean changed = false;
-            for (Object u : src) {
+            for (Object u : (List<?>) urlsObj) {
                 if (u instanceof String) {
                     String nu = to12((String) u);
                     if (nu != null && !nu.equals(u)) { neu.add(nu); changed = true; }
@@ -367,7 +407,6 @@ public class XposedEntry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) { }
     }
 
-    /** 核心：任意含 badge 的 URL -> 12 级 */
     private String to12(String uri) {
         if (uri == null || uri.isEmpty()) return null;
         if (!uri.contains("badge")) return null;
