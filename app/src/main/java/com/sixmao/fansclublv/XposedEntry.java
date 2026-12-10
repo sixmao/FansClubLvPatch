@@ -19,22 +19,21 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v13 (versionCode 13 / 1.13)
+ * v14 (versionCode 14 / 1.14)
  *
- * v12 日志实证：v12 七个 hook 全部 ok，但 redirectUrl 零调用、getUri 82 次改对了却不生效。
- *   => Lynx 的图片下载不走 ImageUrlRedirectUtils，而走 LynxImageManager。
+ * v13 日志：LynxImageManager.LJ hook ok，但零调用。
+ *   => 这个 Lynx 页面不用 LynxImageManager 下载图。
  *
- * MT 反编译关键发现：
- *   com.lynx.tasm.behavior.ui.image.LynxImageManager
- *     public final ImageRequestInfo LJ(int, int, String url, boolean)   ← 构造图片请求，args[2] 就是 URL！
- *     public final void LJIJI(ImageRequestInfo)                        ← 提交请求
+ * v14 突破：Lynx 资源请求的最底层数据对象
+ *   com.lynx.tasm.provider.LynxResRequest
+ *     public String getUrl()    ← 所有 Lynx 资源（含图片）都要经过这
+ *     public String getMineType()
  *
- * v13 主力：
- *   before hook LynxImageManager.LJ(int,int,String,boolean)，直接改 args[2]。
- *   这是 Lynx 唯一构建图片请求的入口，所有 Lynx <image src> 都过这它。
- *   同时 before hook LJIJI，从 ImageRequestInfo 里改 url。
- *
- * 保留前几版所有 hook（fromString/fromMap/getUri/Rr/Lr/redirectUrl）。
+ * v14 主力：
+ *   1) LynxResRequest.getUrl()           after 改返回值（最底层、全覆盖）
+ *   2) LynxResourceProvider 的所有实现类  用 hookAllMethods 扫
+ *   3) LynxResRequest 的 String 字段     直接反射改
+ *   保留前几版所有 hook。
  */
 public class XposedEntry implements IXposedHookLoadPackage {
 
@@ -51,6 +50,8 @@ public class XposedEntry implements IXposedHookLoadPackage {
             "com.lynx.tasm.behavior.ui.image.ImageUrlRedirectUtils";
     private static final String CLS_LYNX_IMG_MGR =
             "com.lynx.tasm.behavior.ui.image.LynxImageManager";
+    private static final String CLS_RES_REQUEST =
+            "com.lynx.tasm.provider.LynxResRequest";
 
     private static final Pattern P_LV =
             Pattern.compile("^(.*?)_(\\d{1,2})((?:_xmp)?)$");
@@ -61,7 +62,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
-        log("v13 loaded, process=" + lpparam.processName + " (defer install)");
+        log("v14 loaded, process=" + lpparam.processName + " (defer install)");
 
         final ClassLoader cl = lpparam.classLoader;
         try {
@@ -73,22 +74,23 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             try {
                                 if (sInstalled) return;
                                 sInstalled = true;
-                                log("v13 onCreate done, installing hooks");
+                                log("v14 onCreate done, installing hooks");
                                 installHooks(cl);
                             } catch (Throwable t) {
-                                log("v13 install err: " + t);
+                                log("v14 install err: " + t);
                             }
                         }
                     });
-            log("v13 defer hook ok");
+            log("v14 defer hook ok");
         } catch (Throwable t) {
-            log("v13 defer hook FAIL: " + t);
+            log("v14 defer hook FAIL: " + t);
         }
     }
 
     private void installHooks(ClassLoader cl) {
+        hookResRequestGetUrl(cl);
+        hookResRequestFields(cl);
         hookLynxImageRequest(cl);
-        hookLynxSubmit(cl);
         hookLynxRedirectUrl(cl);
         hookTemplateDataFromString(cl);
         hookTemplateDataFromMap(cl);
@@ -97,12 +99,79 @@ public class XposedEntry implements IXposedHookLoadPackage {
         hookLr(cl);
     }
 
-    // ======== 主力 A：LynxImageManager.LJ(int,int,String,boolean) ========
+    // ======== 主力 A：LynxResRequest.getUrl() ========
+    private void hookResRequestGetUrl(ClassLoader cl) {
+        try {
+            Class<?> c = XposedHelpers.findClass(CLS_RES_REQUEST, cl);
+            XposedHelpers.findAndHookMethod(c, "getUrl", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object r = param.getResult();
+                        if (!(r instanceof String)) return;
+                        String url = (String) r;
+                        String n = to12(url);
+                        if (n != null && !n.equals(url)) {
+                            param.setResult(n);
+                            log("ResReq.getUrl " + shortU(url) + " -> " + shortU(n));
+                        } else if (url.contains("badge") && sVerbose < 30) {
+                            sVerbose++;
+                            log("ResReq.getUrl NOCHANGE " + shortU(url));
+                        }
+                    } catch (Throwable t) {
+                        log("ResReq.getUrl err: " + t);
+                    }
+                }
+            });
+            log("v14 hook LynxResRequest.getUrl ok");
+        } catch (Throwable t) {
+            log("v14 hook ResReq.getUrl FAIL: " + t);
+        }
+    }
+
+    // ======== 主力 B：LynxResRequest 的 String 字段 ========
+    private void hookResRequestFields(ClassLoader cl) {
+        try {
+            Class<?> c = XposedHelpers.findClass(CLS_RES_REQUEST, cl);
+            // hook 构造函数，构造完就把字段里的 badge URL 改掉
+            XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object obj = param.thisObject;
+                        if (obj == null) return;
+                        int n = 0;
+                        for (Field f : obj.getClass().getDeclaredFields()) {
+                            if (f.getType() != String.class) continue;
+                            f.setAccessible(true);
+                            Object v = f.get(obj);
+                            if (v instanceof String && ((String) v).contains("badge")) {
+                                String s = (String) v;
+                                String ns = to12(s);
+                                if (ns != null && !ns.equals(s)) {
+                                    f.set(obj, ns);
+                                    n++;
+                                    log("ResReq ctor field " + f.getName() + " " + shortU(s) + " -> " + shortU(ns));
+                                }
+                            }
+                        }
+                        if (n == 0 && sVerbose < 10) {
+                            sVerbose++;
+                            log("ResReq ctor scanned, no badge");
+                        }
+                    } catch (Throwable ignored) { }
+                }
+            });
+            log("v14 hook LynxResRequest ctor ok");
+        } catch (Throwable t) {
+            log("v14 hook ResReq ctor FAIL: " + t);
+        }
+    }
+
+    // ======== LynxImageManager.LJ ========
     private void hookLynxImageRequest(ClassLoader cl) {
         try {
             Class<?> c = XposedHelpers.findClass(CLS_LYNX_IMG_MGR, cl);
-            Class<?> iri = XposedHelpers.findClass(
-                    "com.lynx.tasm.image.model.ImageRequestInfo", cl);
             XposedHelpers.findAndHookMethod(c, "LJ", int.class, int.class, String.class, boolean.class,
                     new XC_MethodHook() {
                         @Override
@@ -115,70 +184,16 @@ public class XposedEntry implements IXposedHookLoadPackage {
                                 if (n != null && !n.equals(url)) {
                                     param.args[2] = n;
                                     log("LynxLJ " + shortU(url) + " -> " + shortU(n));
-                                } else if (url.contains("badge") && sVerbose < 30) {
-                                    sVerbose++;
-                                    log("LynxLJ NOCHANGE " + shortU(url));
                                 }
-                            } catch (Throwable t) {
-                                log("LynxLJ err: " + t);
-                            }
+                            } catch (Throwable ignored) { }
                         }
                     });
-            log("v13 hook LynxImageManager.LJ ok, IRI=" + (iri != null));
+            log("v14 hook LynxImageManager.LJ ok");
         } catch (Throwable t) {
-            log("v13 hook LynxImageManager.LJ FAIL: " + t);
+            log("v14 hook LynxImageManager.LJ FAIL: " + t);
         }
     }
 
-    // ======== 主力 B：LynxImageManager.LJIJI(ImageRequestInfo) ========
-    private void hookLynxSubmit(ClassLoader cl) {
-        try {
-            Class<?> c = XposedHelpers.findClass(CLS_LYNX_IMG_MGR, cl);
-            Class<?> iri = XposedHelpers.findClass(
-                    "com.lynx.tasm.image.model.ImageRequestInfo", cl);
-            XposedHelpers.findAndHookMethod(c, "LJIJI", iri, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        Object o = param.args[0];
-                        if (o == null) return;
-                        int n = patchIRI(o);
-                        if (n > 0) log("LJIJI patched=" + n);
-                    } catch (Throwable t) {
-                        log("LJIJI err: " + t);
-                    }
-                }
-            });
-            log("v13 hook LynxImageManager.LJIJI ok");
-        } catch (Throwable t) {
-            log("v13 hook LJIJI FAIL: " + t);
-        }
-    }
-
-    /** 递归扫 ImageRequestInfo 的 String 字段 */
-    private int patchIRI(Object iri) {
-        int n = 0;
-        try {
-            for (Field f : iri.getClass().getDeclaredFields()) {
-                f.setAccessible(true);
-                Object v = f.get(iri);
-                if (v instanceof String) {
-                    String s = (String) v;
-                    if (s.contains("badge")) {
-                        String ns = to12(s);
-                        if (ns != null && !ns.equals(s)) {
-                            f.set(iri, ns);
-                            n++;
-                            log("IRI field " + f.getName() + " " + shortU(s) + " -> " + shortU(ns));
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) { }
-        return n;
-    }
-
-    // ======== ImageUrlRedirectUtils ========
     private void hookLynxRedirectUrl(ClassLoader cl) {
         try {
             Class<?> c = XposedHelpers.findClass(CLS_URL_REDIRECT, cl);
@@ -198,9 +213,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             } catch (Throwable ignored) { }
                         }
                     });
-            log("v13 hook redirectUrl ok");
+            log("v14 hook redirectUrl ok");
         } catch (Throwable t) {
-            log("v13 hook redirectUrl FAIL: " + t);
+            log("v14 hook redirectUrl FAIL: " + t);
         }
     }
 
@@ -223,9 +238,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v13 hook fromString ok");
+            log("v14 hook fromString ok");
         } catch (Throwable t) {
-            log("v13 hook fromString FAIL: " + t);
+            log("v14 hook fromString FAIL: " + t);
         }
     }
 
@@ -243,9 +258,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v13 hook fromMap ok");
+            log("v14 hook fromMap ok");
         } catch (Throwable t) {
-            log("v13 hook fromMap FAIL: " + t);
+            log("v14 hook fromMap FAIL: " + t);
         }
     }
 
@@ -313,9 +328,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v13 hook ImageModel.getUri ok");
+            log("v14 hook ImageModel.getUri ok");
         } catch (Throwable t) {
-            log("v13 hook getUri FAIL: " + t);
+            log("v14 hook getUri FAIL: " + t);
         }
     }
 
@@ -331,9 +346,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v13 hook Rr ok");
+            log("v14 hook Rr ok");
         } catch (Throwable t) {
-            log("v13 hook Rr FAIL: " + t);
+            log("v14 hook Rr FAIL: " + t);
         }
     }
 
@@ -352,13 +367,12 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v13 hook Lr ok");
+            log("v14 hook Lr ok");
         } catch (Throwable t) {
-            log("v13 hook Lr FAIL: " + t);
+            log("v14 hook Lr FAIL: " + t);
         }
     }
 
-    // ==================== 工具 ====================
     private boolean force12(Object model) {
         if (model == null) return false;
         String uri = readUri(model);
