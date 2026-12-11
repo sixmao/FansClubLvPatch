@@ -19,17 +19,17 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * v14 (versionCode 14 / 1.14)
+ * v15 (versionCode 14 / 1.14)
  *
  * v13 日志：LynxImageManager.LJ hook ok，但零调用。
  *   => 这个 Lynx 页面不用 LynxImageManager 下载图。
  *
- * v14 突破：Lynx 资源请求的最底层数据对象
+ * v15 突破：Lynx 资源请求的最底层数据对象
  *   com.lynx.tasm.provider.LynxResRequest
  *     public String getUrl()    ← 所有 Lynx 资源（含图片）都要经过这
  *     public String getMineType()
  *
- * v14 主力：
+ * v15 主力：
  *   1) LynxResRequest.getUrl()           after 改返回值（最底层、全覆盖）
  *   2) LynxResourceProvider 的所有实现类  用 hookAllMethods 扫
  *   3) LynxResRequest 的 String 字段     直接反射改
@@ -62,7 +62,7 @@ public class XposedEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) return;
-        log("v14 loaded, process=" + lpparam.processName + " (defer install)");
+        log("v15 loaded, process=" + lpparam.processName + " (defer install)");
 
         final ClassLoader cl = lpparam.classLoader;
         try {
@@ -74,16 +74,16 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             try {
                                 if (sInstalled) return;
                                 sInstalled = true;
-                                log("v14 onCreate done, installing hooks");
+                                log("v15 onCreate done, installing hooks");
                                 installHooks(cl);
                             } catch (Throwable t) {
-                                log("v14 install err: " + t);
+                                log("v15 install err: " + t);
                             }
                         }
                     });
-            log("v14 defer hook ok");
+            log("v15 defer hook ok");
         } catch (Throwable t) {
-            log("v14 defer hook FAIL: " + t);
+            log("v15 defer hook FAIL: " + t);
         }
     }
 
@@ -123,9 +123,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("v14 hook LynxResRequest.getUrl ok");
+            log("v15 hook LynxResRequest.getUrl ok");
         } catch (Throwable t) {
-            log("v14 hook ResReq.getUrl FAIL: " + t);
+            log("v15 hook ResReq.getUrl FAIL: " + t);
         }
     }
 
@@ -162,9 +162,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook LynxResRequest ctor ok");
+            log("v15 hook LynxResRequest ctor ok");
         } catch (Throwable t) {
-            log("v14 hook ResReq ctor FAIL: " + t);
+            log("v15 hook ResReq ctor FAIL: " + t);
         }
     }
 
@@ -188,9 +188,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             } catch (Throwable ignored) { }
                         }
                     });
-            log("v14 hook LynxImageManager.LJ ok");
+            log("v15 hook LynxImageManager.LJ ok");
         } catch (Throwable t) {
-            log("v14 hook LynxImageManager.LJ FAIL: " + t);
+            log("v15 hook LynxImageManager.LJ FAIL: " + t);
         }
     }
 
@@ -213,9 +213,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                             } catch (Throwable ignored) { }
                         }
                     });
-            log("v14 hook redirectUrl ok");
+            log("v15 hook redirectUrl ok");
         } catch (Throwable t) {
-            log("v14 hook redirectUrl FAIL: " + t);
+            log("v15 hook redirectUrl FAIL: " + t);
         }
     }
 
@@ -238,9 +238,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook fromString ok");
+            log("v15 hook fromString ok");
         } catch (Throwable t) {
-            log("v14 hook fromString FAIL: " + t);
+            log("v15 hook fromString FAIL: " + t);
         }
     }
 
@@ -258,9 +258,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook fromMap ok");
+            log("v15 hook fromMap ok");
         } catch (Throwable t) {
-            log("v14 hook fromMap FAIL: " + t);
+            log("v15 hook fromMap FAIL: " + t);
         }
     }
 
@@ -328,9 +328,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook ImageModel.getUri ok");
+            log("v15 hook ImageModel.getUri ok");
         } catch (Throwable t) {
-            log("v14 hook getUri FAIL: " + t);
+            log("v15 hook getUri FAIL: " + t);
         }
     }
 
@@ -346,9 +346,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook Rr ok");
+            log("v15 hook Rr ok");
         } catch (Throwable t) {
-            log("v14 hook Rr FAIL: " + t);
+            log("v15 hook Rr FAIL: " + t);
         }
     }
 
@@ -367,9 +367,9 @@ public class XposedEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
                 }
             });
-            log("v14 hook Lr ok");
+            log("v15 hook Lr ok");
         } catch (Throwable t) {
-            log("v14 hook Lr FAIL: " + t);
+            log("v15 hook Lr FAIL: " + t);
         }
     }
 
