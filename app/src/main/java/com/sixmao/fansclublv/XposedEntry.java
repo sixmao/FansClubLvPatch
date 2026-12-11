@@ -422,25 +422,29 @@ public class XposedEntry implements IXposedHookLoadPackage {
     }
 
     private String to12(String uri) {
-        if (uri == null || uri.isEmpty()) return null;
-        if (!uri.contains("badge")) return null;
+        if (uri == null || uri.isEmpty() || !uri.contains("badge")) return null;
 
-        int dot = uri.lastIndexOf('.');
-        String head, ext = "", tail = "";
-        if (dot >= 0) {
-            head = uri.substring(0, dot);
-            String rest = uri.substring(dot);
-            int q = rest.indexOf('?');
-            if (q >= 0) { ext = rest.substring(0, q); tail = rest.substring(q); }
-            else ext = rest;
-        } else head = uri;
-
-        Matcher m = P_LV.matcher(head);
-        if (!m.matches()) return null;
-        int old;
-        try { old = Integer.parseInt(m.group(2)); } catch (Throwable t) { return null; }
-        if (old < 0 || old > 20) return null;
-        return m.group(1) + "_" + TARGET_LEVEL + m.group(3) + ext + tail;
+        // Match the PNG filename before optional CDN transform or query suffixes.
+        Pattern imageLevel = Pattern.compile("(_)(\\d{1,2})(_xmp)?(\\.png)(?=~|\\?|$)");
+        Matcher m = imageLevel.matcher(uri);
+        StringBuffer out = new StringBuffer();
+        boolean changed = false;
+        while (m.find()) {
+            int old;
+            try { old = Integer.parseInt(m.group(2)); }
+            catch (Throwable ignored) { continue; }
+            if (old < 0 || old > 20 || old == TARGET_LEVEL) {
+                m.appendReplacement(out, Matcher.quoteReplacement(m.group(0)));
+                continue;
+            }
+            String replacement = m.group(1) + TARGET_LEVEL
+                    + (m.group(3) == null ? "" : m.group(3)) + m.group(4);
+            m.appendReplacement(out, Matcher.quoteReplacement(replacement));
+            changed = true;
+        }
+        if (!changed) return null;
+        m.appendTail(out);
+        return out.toString();
     }
 
     private static String shortU(String u) {
