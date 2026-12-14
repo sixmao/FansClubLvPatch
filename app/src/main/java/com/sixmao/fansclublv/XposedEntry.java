@@ -324,7 +324,10 @@ public class XposedEntry implements IXposedHookLoadPackage {
                         if (!(r instanceof String)) return;
                         String uri = (String) r;
                         String n = to12(uri);
-                        if (n != null && !n.equals(uri)) param.setResult(n);
+                        if (n != null && !n.equals(uri)) {
+                            param.setResult(n);
+                            log("HIT ImageModel.getUri " + shortU(uri) + " -> " + shortU(n));
+                        }
                     } catch (Throwable ignored) { }
                 }
             });
@@ -421,25 +424,17 @@ public class XposedEntry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) { }
     }
 
-    private String to12(String uri) {
-        if (uri == null || uri.isEmpty() || !uri.contains("badge")) return null;
+    private static final Pattern TARGET_BADGE_LEVEL =
+            Pattern.compile("(ranklist_fansclub_pop_super_badge_)10(_xmp)?(\\.png)(?=~|\\?|$)");
 
-        // Match the PNG filename before optional CDN transform or query suffixes.
-        Pattern imageLevel = Pattern.compile("(_)(\\d{1,2})(_xmp)?(\\.png)(?=~|\\?|$)");
-        Matcher m = imageLevel.matcher(uri);
+    private String to12(String uri) {
+        if (uri == null || uri.isEmpty() || !uri.contains("ranklist_fansclub_pop_super_badge_10")) return null;
+        Matcher m = TARGET_BADGE_LEVEL.matcher(uri);
         StringBuffer out = new StringBuffer();
         boolean changed = false;
         while (m.find()) {
-            int old;
-            try { old = Integer.parseInt(m.group(2)); }
-            catch (Throwable ignored) { continue; }
-            if (old < 0 || old > 20 || old == TARGET_LEVEL) {
-                m.appendReplacement(out, Matcher.quoteReplacement(m.group(0)));
-                continue;
-            }
-            String replacement = m.group(1) + TARGET_LEVEL
-                    + (m.group(3) == null ? "" : m.group(3)) + m.group(4);
-            m.appendReplacement(out, Matcher.quoteReplacement(replacement));
+            m.appendReplacement(out, Matcher.quoteReplacement(
+                    m.group(1) + "12" + (m.group(2) == null ? "" : m.group(2)) + m.group(3)));
             changed = true;
         }
         if (!changed) return null;
